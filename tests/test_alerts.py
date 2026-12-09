@@ -160,3 +160,27 @@ def test_rain_in_window_from_a_series_accumulated_since_the_run_start():
     later = {t0 + timedelta(hours=1): 0.5, t0 + timedelta(hours=2): 0.8}
     assert abs(alerts.rain_in_window(later, t0) - 0.8) < 1e-9  # t0 before the run's first hour: all of it
     assert alerts.rain_in_window({}, t0) is None
+
+
+def test_our_2km_copy_answers_like_the_map_service(tmp_path):
+    from winemap_ingest import harmonie as hm
+
+    store = LocalStore(tmp_path)
+    grid2 = {"crs": "EPSG:4326", "west": 3.0, "north": 53.8, "dx": 0.029, "dy": 0.018, "width": 160, "height": 180}
+    steps = [NOW.replace(minute=0, second=0, microsecond=0) + timedelta(hours=i + 1) for i in range(60)]
+    temp = np.full((60, 180, 160), 5.0, dtype=np.float32)
+    temp[17] = -1.5  # a frosty hour 18 h ahead
+    rain = np.full((60, 180, 160), 0.5, dtype=np.float32)
+    names = [s.strftime("%Y-%m-%dT%H:%M:%SZ") for s in steps]
+    store.put("harmonie/R/temp.tif", hm.cog(temp, grid2, names))
+    store.put("harmonie/R/rain.tif", hm.cog(rain, grid2, names))
+    run = NOW.replace(minute=0, second=0, microsecond=0)
+    index = {"run": run.strftime("%Y-%m-%dT%H:%M:%SZ"), "steps": names, "grid": grid2,
+             "files": {"temp": "R/temp.tif", "rain": "R/rain.tif"}}  # fmt: skip
+    store.put(hm.INDEX, json.dumps(index).encode())
+
+    ours = alerts.Ours.load(store, NOW)
+    low, high, rain24 = ours(136854.3, 456459.9, NOW)  # Utrecht (RD)
+    assert low == (-1.5, steps[17]) and high[0] == 5.0
+    assert abs(rain24 - 24 * 0.5) < 1e-6
+    assert alerts.Ours.load(store, NOW + timedelta(hours=7)) is None  # too old: the map service instead

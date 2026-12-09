@@ -27,8 +27,10 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
+from pyproj import Transformer
 
 from . import grid
+from . import harmonie as hm
 from .health import notify
 from .rain import DAY_START, INDEX, ckey, hkey, parse_hour, read_cog
 from .store import open_store
@@ -145,6 +147,49 @@ def harmonie(x: float, y: float, now: datetime) -> tuple[Extreme, Extreme, float
     low = min(((v, t) for t, v in temp.items()), default=None)
     high = max(((v, t) for t, v in temp.items()), default=None)
     return low, high, rain_in_window(acc, now.replace(minute=0, second=0, microsecond=0))
+
+
+OURS_MAX_AGE = timedelta(hours=6)  # older than this: our 2 km copy has stopped; ask the map service
+_TO_LONLAT = Transformer.from_crs(grid.RD_CRS, "EPSG:4326", always_xy=True)
+
+
+class Ours:
+    """The 2 km forecast from our own copy of KNMI's files (harmonie.py, Jasper 9 Dec 2026): the same answer as
+    `harmonie` (lowest and highest 2 m temperature in 48 h, rain in 24 h), read from two small COGs once an hour."""
+
+    def __init__(self, index: dict, temp: np.ndarray, rain: np.ndarray):
+        self.grid = index["grid"]
+        self.steps = [datetime.fromisoformat(s.replace("Z", "+00:00")) for s in index["steps"]]
+        self.temp, self.rain = temp, rain
+
+    @classmethod
+    def load(cls, store, now: datetime) -> Ours | None:
+        idx = json.loads(store.get(hm.INDEX) or b"{}")
+        if not idx.get("files") or not idx.get("run"):
+            return None
+        if now - datetime.fromisoformat(idx["run"].replace("Z", "+00:00")) > OURS_MAX_AGE:
+            return None
+        t, r = store.get(hm.PREFIX + idx["files"]["temp"]), store.get(hm.PREFIX + idx["files"]["rain"])
+        return cls(idx, read_cog(t), read_cog(r)) if t and r else None
+
+    def __call__(self, x: float, y: float, now: datetime) -> tuple[Extreme, Extreme, float | None]:
+        lon, lat = _TO_LONLAT.transform(x, y)
+        g = self.grid
+        col, row = int((lon - g["west"]) // g["dx"]), int((g["north"] - lat) // g["dy"])
+        if not (0 <= row < g["height"] and 0 <= col < g["width"]):
+            raise ValueError("outside the 2 km grid")
+        t0 = now.replace(minute=0, second=0, microsecond=0)
+        temp = [
+            (float(self.temp[i, row, col]), t)
+            for i, t in enumerate(self.steps)
+            if t0 <= t <= t0 + timedelta(hours=48) and np.isfinite(self.temp[i, row, col])
+        ]
+        rain = [
+            float(self.rain[i, row, col])
+            for i, t in enumerate(self.steps)
+            if t0 < t <= t0 + timedelta(hours=24) and np.isfinite(self.rain[i, row, col])
+        ]
+        return min(temp, default=None), max(temp, default=None), (sum(rain) if rain else None)
 
 
 class RainSums:
@@ -266,9 +311,15 @@ def run(
     # once an hour: HARMONIE (frost, heat, heavy rain) and the rain since each recent spray
     last = state.get("hourly")
     if not last or now - datetime.fromisoformat(last) >= HOURLY:
+        fc = forecast
+        if fc is harmonie:  # our 2 km copy when it is there and fresh, else KNMI's map service (DINI 5.5 km)
+            fc = Ours.load(store, now) or harmonie
+            log(
+                "forecast: KNMI HARMONIE 2 km (our copy)" if fc is not harmonie else "forecast: KNMI DINI (map service)"
+            )
         for p in places:
             try:
-                low, high, rain24 = forecast(p["x"], p["y"], now)
+                low, high, rain24 = fc(p["x"], p["y"], now)
             except Exception as e:  # noqa: BLE001
                 log(f"{p['name']}: forecast failed ({e})")
             else:

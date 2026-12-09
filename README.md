@@ -17,6 +17,8 @@ in a Cloudflare R2 bucket:
 | `rain/index.json` | the available hours and days, and up to when the data is final |
 | `rain/nowcast/YYYYMMDDHHMM.tif` | KNMI nowcast run: 25 bands, 5-minute steps now -> +2 h, in mm/h (kept a day) |
 | `rain/nowcast/index.json` | the newest nowcast run and its step times |
+| `harmonie/<run>/temp.tif`, `rain.tif` | KNMI HARMONIE 2 km (uwcw-ha-det-nl-s1): 60 bands, 2 m temperature (°C) and rain per hour (mm), the Netherlands, EPSG:4326, 128 x 128 tiles (last 3 runs) |
+| `harmonie/index.json` | the newest run, its time steps, files and grid (`harmonie.yml`, hourly) |
 
 A sum over any period (this season, or chosen days) is `cum[last day] − cum[day before the first]`: two files.
 
