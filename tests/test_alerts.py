@@ -184,3 +184,20 @@ def test_our_2km_copy_answers_like_the_map_service(tmp_path):
     assert low == (-1.5, steps[17]) and high[0] == 5.0
     assert abs(rain24 - 24 * 0.5) < 1e-6
     assert alerts.Ours.load(store, NOW + timedelta(hours=7)) is None  # too old: the map service instead
+
+
+def test_old_2km_set_is_used_again_when_knmi_brings_it_back(monkeypatch):
+    t = NOW.replace(minute=0, second=0, microsecond=0)
+    calls = []
+
+    def series(layer, x, y, hours, now, run=None, wms=alerts.WMS):
+        calls.append((layer, wms))
+        if layer == alerts.OLD_TEMP:
+            return {t + timedelta(hours=5): -0.5, t + timedelta(hours=9): 3.0}
+        return {t + timedelta(hours=1): 1.0, t + timedelta(hours=2): 2.5}  # hourly rain: summed
+
+    monkeypatch.setattr(alerts, "_run", {"old": True})
+    monkeypatch.setattr(alerts, "_series", series)
+    low, high, rain24 = alerts.harmonie(136854.3, 456459.9, NOW)
+    assert low == (-0.5, t + timedelta(hours=5)) and high[0] == 3.0 and rain24 == 3.5
+    assert {w for _, w in calls} == {alerts.OLD_WMS}

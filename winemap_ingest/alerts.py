@@ -52,6 +52,10 @@ HOURLY = timedelta(minutes=55)
 # 9 Dec 2026, winemap-nl web/src/weather/knmi.ts); the 2 km files come next. Its rain is accumulated from the start of
 # each run, so every series is asked for one run (DIM_REFERENCE_TIME): without it KNMI mixes older runs in.
 WMS = "https://geoservices.knmi.nl/adagucserver?dataset=uwcw-ha-det-dini-5p5km"
+# The old 2 km set kept as a backup (Jasper, 9 Dec 2026: "perhaps the old data stream comes back online"): when KNMI
+# lists its layers again it is used before DINI, with its own layer names and hourly rain (no run to pin).
+OLD_WMS = "https://geoservices.knmi.nl/adagucserver?dataset=uwcw_ha43_nl_2km"
+OLD_TEMP, OLD_RAIN = "air_temperature_hagl", "total_precipitation_accumulation_01h_hagl"
 NL = ZoneInfo("Europe/Amsterdam")
 
 
@@ -99,7 +103,23 @@ def rain_in_window(acc: dict[datetime, float], t0: datetime) -> float | None:
     return max(0.0, last - acc.get(t0, 0.0))
 
 
-def _series(layer: str, x: float, y: float, hours: int, now: datetime, run: str | None = None) -> dict[datetime, float]:
+def old_set_back() -> bool:
+    """Whether KNMI serves the old 2 km set again (its capabilities list the temperature layer); asked once per job."""
+    if "old" not in _run:
+        try:
+            req = urllib.request.Request(
+                f"{OLD_WMS}&SERVICE=WMS&REQUEST=GetCapabilities", headers={"User-Agent": "winemap-alerts"}
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                _run["old"] = f"<Name>{OLD_TEMP}</Name>" in r.read().decode("utf-8", "replace")
+        except OSError:
+            _run["old"] = False
+    return bool(_run["old"])
+
+
+def _series(
+    layer: str, x: float, y: float, hours: int, now: datetime, run: str | None = None, wms: str = WMS
+) -> dict[datetime, float]:
     t0 = now.replace(minute=0, second=0, microsecond=0)
     t1 = t0 + timedelta(hours=hours)
     q = {
@@ -119,7 +139,7 @@ def _series(layer: str, x: float, y: float, hours: int, now: datetime, run: str 
     }
     if run:
         q["DIM_REFERENCE_TIME"] = run
-    req = urllib.request.Request(f"{WMS}&{urllib.parse.urlencode(q)}", headers={"User-Agent": "winemap-alerts"})
+    req = urllib.request.Request(f"{wms}&{urllib.parse.urlencode(q)}", headers={"User-Agent": "winemap-alerts"})
     with urllib.request.urlopen(req, timeout=30) as r:
         data = json.loads(r.read())
     d = (data[0] if isinstance(data, list) and data else data).get("data", {})
@@ -141,6 +161,12 @@ Extreme = tuple[float, datetime] | None
 def harmonie(x: float, y: float, now: datetime) -> tuple[Extreme, Extreme, float | None]:
     """Lowest and highest 2 m temperature (and when) in 48 h, total precipitation in 24 h — from the public KNMI map
     service."""
+    if old_set_back():  # the old 2 km set is online again: hourly rain, summed
+        temp = _series(OLD_TEMP, x, y, 48, now, wms=OLD_WMS)
+        rain = _series(OLD_RAIN, x, y, 24, now, wms=OLD_WMS)
+        low = min(((v, t) for t, v in temp.items()), default=None)
+        high = max(((v, t) for t, v in temp.items()), default=None)
+        return low, high, (sum(rain.values()) if rain else None)
     run = latest_run()
     temp = _series("air_temperature_hagl", x, y, 48, now, run)
     acc = _series("total_precipitation_accumulation_gl", x, y, 24, now, run)
