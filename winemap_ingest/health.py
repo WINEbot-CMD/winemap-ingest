@@ -33,6 +33,9 @@ SITES = {
     # its own Worker since 29 Oct 2026, without Cloudflare Access (staging-winemap-nl… is a preview of the live Worker)
     "staging": "https://winemap-nl-staging.wopferu.workers.dev/",
 }
+# the growers' files route (winemap-nl docs/71, Jasper 10 Dec 2026): on the sites that have it; live joins with the
+# release of files on R2 (winemap-nl docs/71 checklist step 4)
+FILES_SITES = ("staging",)
 STATE = "monitor/state.json"
 STATUS = "https://app.vinecontext.com/api/status"  # live: it has the secrets for the free-plan meter
 QUOTA_ALERT = 0.8
@@ -223,6 +226,26 @@ def check_powersync(ps_url: str, sign_in) -> dict:
     return {"ok": ok, "ms": round((time.monotonic() - t0) * 1000), "detail": detail}
 
 
+def check_files_route(site: str, headers: dict[str, str]) -> dict:
+    """The growers' files (winemap-nl worker/files.js): without a sign-in /api/files/link must answer 401. 503 means
+    the site has no files bucket; anything else means the route is broken."""
+    req = urllib.request.Request(
+        f"{site.rstrip('/')}/api/files/link",
+        data=b"{}",
+        headers={"User-Agent": "winemap-health", "Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return {"ok": False, "detail": f"answered {r.status} without a sign-in (expected 401)"}
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return {"ok": True, "detail": "answers 401 without a sign-in (ok)"}
+        return {"ok": False, "detail": f"answered {e.code} (expected 401)"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "detail": str(e)[:160]}
+
+
 def check_nowcast_path(site: str, headers: dict[str, str]) -> dict:
     """What Live (2 h) does in the browser: the nowcast index through the site's /wx route, then a range read of
     the nowcast COG it points at. ok = both work; age = minutes since the run."""
@@ -353,6 +376,8 @@ def problems(state: dict, now: datetime) -> dict[str, str]:
             out[f"site:{name}"] = f"Winemap {name} is down: {s['detail']}"
         elif s.get("nowcast") and not s["nowcast"]["ok"]:
             out[f"wx:{name}"] = f"Live 2 h on {name} cannot read the nowcast: {s['nowcast']['detail']}"
+        if s["ok"] and s.get("files") and not s["files"]["ok"]:
+            out[f"files:{name}"] = f"Growers' files on {name} (/api/files) do not work: {s['files']['detail']}"
     sb = state.get("supabase")
     if sb and not sb["ok"]:
         out["supabase"] = f"The accounts database (Supabase) does not answer: {sb['detail']}"
@@ -441,6 +466,8 @@ def run(
         for name, url in SITES.items():
             if name in checked:
                 checked[name]["nowcast"] = check_nowcast_path(url, headers)
+                if name in FILES_SITES:
+                    checked[name]["files"] = check_files_route(url, headers)
     for name, s in checked.items():  # since when up / down
         prev = old.get("sites", {}).get(name)
         s["since"] = prev["since"] if prev and prev.get("ok") == s["ok"] else _iso(now)
