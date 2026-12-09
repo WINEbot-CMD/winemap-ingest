@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.parse
 import urllib.request
 from datetime import UTC, date, datetime, timedelta
@@ -44,7 +45,11 @@ HEAT_C = 30.0
 HEAT_SEVERE_C = 35.0
 WASHOFF_MM = 15.0
 HOURLY = timedelta(minutes=55)
-WMS = "https://geoservices.knmi.nl/adagucserver?dataset=uwcw_ha43_nl_2km"
+# KNMI took the 2 km Dutch HARMONIE set (uwcw_ha43_nl_2km) off its map service (about 8 Dec 2026); its successor
+# (uwcw-ha-det-nl-s1, 2 km) comes only as files. For now the DINI set (5.5 km, same model) from the map service (Jasper,
+# 9 Dec 2026, winemap-nl web/src/weather/knmi.ts); the 2 km files come next. Its rain is accumulated from the start of
+# each run, so every series is asked for one run (DIM_REFERENCE_TIME): without it KNMI mixes older runs in.
+WMS = "https://geoservices.knmi.nl/adagucserver?dataset=uwcw-ha-det-dini-5p5km"
 NL = ZoneInfo("Europe/Amsterdam")
 
 
@@ -64,7 +69,35 @@ def rain_soon(rates: np.ndarray, steps: list[datetime], now: datetime) -> tuple[
     return total, start
 
 
-def _series(layer: str, x: float, y: float, hours: int, now: datetime) -> dict[datetime, float]:
+_run: dict[str, str | None] = {}
+
+
+def latest_run() -> str | None:
+    """The newest HARMONIE run (the default of the reference_time dimension), asked once per job run."""
+    if "run" not in _run:
+        try:
+            req = urllib.request.Request(
+                f"{WMS}&SERVICE=WMS&REQUEST=GetCapabilities", headers={"User-Agent": "winemap-alerts"}
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                xml = r.read().decode("utf-8", "replace")
+            m = re.search(r'<Dimension name="reference_time"[^>]*default="([^"]+)"', xml)
+            _run["run"] = m.group(1) if m else None
+        except OSError:
+            _run["run"] = None
+    return _run["run"]
+
+
+def rain_in_window(acc: dict[datetime, float], t0: datetime) -> float | None:
+    """Rain (mm) after `t0` up to the end of a series accumulated from the run start: the last value minus the value at
+    t0 (zero when t0 is before the run's first hour)."""
+    if not acc:
+        return None
+    last = acc[max(acc)]
+    return max(0.0, last - acc.get(t0, 0.0))
+
+
+def _series(layer: str, x: float, y: float, hours: int, now: datetime, run: str | None = None) -> dict[datetime, float]:
     t0 = now.replace(minute=0, second=0, microsecond=0)
     t1 = t0 + timedelta(hours=hours)
     q = {
@@ -82,11 +115,14 @@ def _series(layer: str, x: float, y: float, hours: int, now: datetime) -> dict[d
         "INFO_FORMAT": "application/json",
         "TIME": f"{t0:%Y-%m-%dT%H:%M:%SZ}/{t1:%Y-%m-%dT%H:%M:%SZ}",
     }
+    if run:
+        q["DIM_REFERENCE_TIME"] = run
     req = urllib.request.Request(f"{WMS}&{urllib.parse.urlencode(q)}", headers={"User-Agent": "winemap-alerts"})
     with urllib.request.urlopen(req, timeout=30) as r:
         data = json.loads(r.read())
     d = (data[0] if isinstance(data, list) and data else data).get("data", {})
-    while isinstance(d, dict) and d and not any(str(k)[:2] == "20" and "T" in str(k) for k in d):
+    # down to the innermost {time: value}: one run asked for is nested under its own reference time (also a time stamp)
+    while isinstance(d, dict) and d and isinstance(next(iter(d.values())), dict):
         d = next(iter(d.values()))
     out = {}
     for k, v in (d or {}).items():
@@ -103,11 +139,12 @@ Extreme = tuple[float, datetime] | None
 def harmonie(x: float, y: float, now: datetime) -> tuple[Extreme, Extreme, float | None]:
     """Lowest and highest 2 m temperature (and when) in 48 h, total precipitation in 24 h — from the public KNMI map
     service."""
-    temp = _series("air_temperature_hagl", x, y, 48, now)
-    rain = _series("total_precipitation_accumulation_01h_hagl", x, y, 24, now)
+    run = latest_run()
+    temp = _series("air_temperature_hagl", x, y, 48, now, run)
+    acc = _series("total_precipitation_accumulation_gl", x, y, 24, now, run)
     low = min(((v, t) for t, v in temp.items()), default=None)
     high = max(((v, t) for t, v in temp.items()), default=None)
-    return low, high, (sum(rain.values()) if rain else None)
+    return low, high, rain_in_window(acc, now.replace(minute=0, second=0, microsecond=0))
 
 
 class RainSums:
