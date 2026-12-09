@@ -1,0 +1,37 @@
+# Every hour: KNMI's HARMONIE forecast for the Netherlands at 2 km (uwcw-ha-det-nl-s1, Open Data API; winemap-nl docs/20,
+# Jasper 9 Dec 2026): 2 m temperature and rain per hour, 60 h ahead, as small COGs in winemap-wx for the viewer and the
+# alarms. A new run is listed about 1 h 40 min after its start; when there is none, the job stops after one request.
+name: HARMONIE 2 km (hourly)
+
+on:
+  schedule:
+    - cron: "45 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: harmonie
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  harmonie:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Copy the newest run
+        env:
+          KNMI_API_KEY: ${{ secrets.KNMI_API_KEY }}
+          WX_STORE: r2
+          R2_BUCKET: winemap-wx
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python -m winemap_ingest.harmonie
