@@ -67,7 +67,7 @@ def rain_day(t: datetime) -> date:
     return (t - timedelta(hours=DAY_START)).date()
 
 
-BLOCK = 64  # tile size of the rain COGs (300 x 340 grid -> 5 x 6 tiles a band)
+BLOCK = 128  # tile size of the rain COGs (300 x 340 grid -> 3 x 3 tiles a band; GDAL's COG driver: 128 and up)
 
 
 def cog(arr: np.ndarray, descriptions: list[str] | None = None) -> bytes:
