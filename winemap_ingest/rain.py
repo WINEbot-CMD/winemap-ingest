@@ -67,6 +67,9 @@ def rain_day(t: datetime) -> date:
     return (t - timedelta(hours=DAY_START)).date()
 
 
+BLOCK = 128  # tile size of the rain COGs (300 x 340 grid -> 3 x 3 tiles a band; GDAL's COG driver: 128 and up)
+
+
 def cog(arr: np.ndarray, descriptions: list[str] | None = None) -> bytes:
     """A (bands, H, W) or (H, W) float array as COG bytes (via a temporary GTiff: never write into a COG)."""
     a = arr[None] if arr.ndim == 2 else arr
@@ -93,7 +96,9 @@ def cog(arr: np.ndarray, descriptions: list[str] | None = None) -> bytes:
                 driver="COG",
                 COMPRESS="DEFLATE",
                 PREDICTOR="3",
-                BLOCKSIZE="512",
+                # small tiles (winemap-nl docs/20, 9 Dec 2026): the viewer reads one pixel of a band; with one 512 x 512
+                # tile per band it unpacked the whole band (~1 MB) for every pixel (about 8 s of computing on Today)
+                BLOCKSIZE=str(BLOCK),
                 INTERLEAVE="BAND",  # the viewer reads one band at a time
                 OVERVIEWS="NONE",
             )
@@ -103,6 +108,29 @@ def cog(arr: np.ndarray, descriptions: list[str] | None = None) -> bytes:
 def read_cog(data: bytes) -> np.ndarray:
     with MemoryFile(data) as mem, mem.open() as ds:
         return ds.read().astype(np.float32)
+
+
+def retile(store, first: date, last: date, log=print) -> int:
+    """Rewrites the hour, day and running-total files of `first`..`last` with small tiles (files written before 9 Dec
+    2026 have one 512 x 512 tile per band). Same values and band names; files that already have small tiles are skipped.
+    Returns how many files were rewritten."""
+    done = 0
+    d = first
+    while d <= last:
+        for key in (hkey(d), dkey(d), ckey(d)):
+            raw = store.get(key)
+            if not raw:
+                continue
+            with MemoryFile(raw) as mem, mem.open() as ds:
+                if ds.block_shapes[0] == (BLOCK, BLOCK):
+                    continue
+                arr = ds.read().astype(np.float32)
+                descriptions = [x or "" for x in ds.descriptions]
+            store.put(key, cog(arr, descriptions if any(descriptions) else None), "image/tiff")
+            done += 1
+        d += timedelta(days=1)
+    log(f"retile {first}..{last}: {done} files rewritten")
+    return done
 
 
 def new_index(start: datetime) -> dict:
@@ -383,8 +411,14 @@ def main(argv: list[str] | None = None) -> None:
     lv.add_argument("--max-hours", type=int, default=48)
     fi = sub.add_parser("final")
     fi.add_argument("--zips", type=Path, default=Path("data/zips"))
+    rt = sub.add_parser("retile", help="rewrite older files with small tiles (once)")
+    rt.add_argument("--from", dest="first", required=True, help="first day, e.g. 2026-03-31")
+    rt.add_argument("--to", dest="last", required=True, help="last day, e.g. 2026-12-09")
     a = ap.parse_args(argv)
     store = open_store(a.store)
+    if a.cmd == "retile":
+        retile(store, date.fromisoformat(a.first), date.fromisoformat(a.last))
+        return
     if a.cmd == "backfill":
         start, until = parse_hour(a.start), parse_hour(a.until)
         # one request per year: a small reserve is enough

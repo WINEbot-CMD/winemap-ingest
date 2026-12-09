@@ -188,3 +188,48 @@ def test_final_data_replaces_real_time_hours_and_remakes_the_totals(tmp_path, fi
         store, Archive(), tmp_path / "zips", now=datetime(2026, 10, 17, tzinfo=UTC), log=lambda *_: None
     )
     assert again["final_until"] == "2026-09-05T08"
+
+
+def _old_cog(arr):
+    """A COG as written before 9 Dec 2026: one 512 x 512 tile per band."""
+    import rasterio.shutil
+    from rasterio.io import MemoryFile
+    from rasterio.transform import Affine
+
+    profile = dict(
+        driver="GTiff",
+        width=grid.WIDTH,
+        height=grid.HEIGHT,
+        count=1,
+        dtype="float32",
+        crs=grid.RD_CRS,
+        transform=Affine(*grid.TRANSFORM),
+        nodata=np.nan,
+    )
+    with MemoryFile() as tmp:
+        with tmp.open(**profile) as ds:
+            ds.write(arr[None])
+            ds.set_band_description(1, "2026-12-01")
+        with MemoryFile() as out:
+            rasterio.shutil.copy(tmp.name, out.name, driver="COG", COMPRESS="DEFLATE", BLOCKSIZE="512")
+            return bytes(out.read())
+
+
+def test_rain_cogs_have_small_tiles_and_retile_rewrites_old_files(tmp_path):
+    from datetime import date
+
+    from rasterio.io import MemoryFile
+
+    arr = np.arange(grid.HEIGHT * grid.WIDTH, dtype=np.float32).reshape(grid.HEIGHT, grid.WIDTH) / 100
+    with MemoryFile(rain.cog(arr)) as m, m.open() as ds:
+        assert ds.block_shapes[0] == (rain.BLOCK, rain.BLOCK)
+
+    store = LocalStore(tmp_path)
+    d = date(2026, 12, 1)
+    store.put(rain.dkey(d), _old_cog(arr))
+    assert rain.retile(store, d, d, log=lambda *_: None) == 1
+    with MemoryFile(store.get(rain.dkey(d))) as m, m.open() as ds:
+        assert ds.block_shapes[0] == (rain.BLOCK, rain.BLOCK)
+        assert ds.descriptions[0] == "2026-12-01"
+        np.testing.assert_allclose(ds.read(1), np.round(arr, 2))
+    assert rain.retile(store, d, d, log=lambda *_: None) == 0  # already small: skipped
