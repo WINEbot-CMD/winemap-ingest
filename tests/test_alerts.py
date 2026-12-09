@@ -151,3 +151,12 @@ def test_messages_are_kept_in_the_history(tmp_path):
     )
     kinds = [a["kind"] for a in json.loads(store.get(alerts.HISTORY))["alerts"]]
     assert "rain" in kinds and len(kinds) == 3  # the 2020 entry is gone, the new rain warning is in
+
+
+def test_rain_in_window_from_a_series_accumulated_since_the_run_start():
+    t0 = datetime(2026, 12, 10, 4, tzinfo=UTC)
+    acc = {t0: 0.36, t0 + timedelta(hours=1): 1.23, t0 + timedelta(hours=2): 3.06}
+    assert abs(alerts.rain_in_window(acc, t0) - (3.06 - 0.36)) < 1e-9  # what fell before t0 does not count
+    later = {t0 + timedelta(hours=1): 0.5, t0 + timedelta(hours=2): 0.8}
+    assert abs(alerts.rain_in_window(later, t0) - 0.8) < 1e-9  # t0 before the run's first hour: all of it
+    assert alerts.rain_in_window({}, t0) is None
