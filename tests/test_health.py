@@ -332,3 +332,34 @@ def test_the_renewed_token_is_kept_even_when_the_store_fails_once(monkeypatch, t
     store.put = flaky_put
     health.renewed_token("https://sb", "key", "seed", store)
     assert json.loads(store.get(health.LIVE_SESSION))["token"] == "next-1"
+
+
+def test_files_route_is_up_when_it_asks_for_a_sign_in(monkeypatch):
+    # winemap-nl docs/71 (Jasper, 10 Dec 2026): without a sign-in /api/files/link answers 401; 503 = no files bucket
+    import io
+    import urllib.error
+
+    def answer(status):
+        def urlopen(req, timeout=0):
+            assert req.full_url == "https://x/api/files/link" and req.get_method() == "POST"
+            raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(b"{}"))
+
+        return urlopen
+
+    monkeypatch.setattr(health.urllib.request, "urlopen", answer(401))
+    assert health.check_files_route("https://x/", {})["ok"] is True
+    for status in (503, 404, 500):
+        monkeypatch.setattr(health.urllib.request, "urlopen", answer(status))
+        got = health.check_files_route("https://x/", {})
+        assert got["ok"] is False and str(status) in got["detail"]
+
+
+def test_a_files_route_that_is_down_is_a_problem():
+    st = {
+        "sites": {"staging": {"ok": True, "files": {"ok": False, "detail": "answered 503"}}},
+        "data": {},
+        "jobs_failing": {},
+    }
+    assert "files:staging" in health.problems(st, NOW)
+    st["sites"]["staging"]["files"]["ok"] = True
+    assert "files:staging" not in health.problems(st, NOW)
