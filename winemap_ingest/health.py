@@ -34,8 +34,8 @@ SITES = {
     "staging": "https://winemap-nl-staging.wopferu.workers.dev/",
 }
 # the growers' files route (winemap-nl docs/71, Jasper 10 Dec 2026): on the sites that have it; live joins with the
-# release of files on R2 (winemap-nl docs/71 checklist step 4)
-FILES_SITES = ("staging",)
+# release of files on R2 (winemap-nl docs/71 step 4, live since 10 Dec 2026)
+FILES_SITES = ("live", "staging")
 STATE = "monitor/state.json"
 STATUS = "https://app.vinecontext.com/api/status"  # live: it has the secrets for the free-plan meter
 QUOTA_ALERT = 0.8
