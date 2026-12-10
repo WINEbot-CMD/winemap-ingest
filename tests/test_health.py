@@ -363,3 +363,8 @@ def test_a_files_route_that_is_down_is_a_problem():
     assert "files:staging" in health.problems(st, NOW)
     st["sites"]["staging"]["files"]["ok"] = True
     assert "files:staging" not in health.problems(st, NOW)
+
+
+def test_files_route_is_checked_on_live_and_staging():
+    # live since the release of files on R2 (winemap-nl docs/71 step 4, 10 Dec 2026)
+    assert set(health.FILES_SITES) == {"live", "staging"}
