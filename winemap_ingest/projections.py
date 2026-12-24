@@ -55,6 +55,12 @@ MODELS = ENSEMBLE + COMPARE
 SCENARIOS = ["ssp245", "ssp585"]
 VARS = ["tasmax", "tasmin", "pr", "hd35", "tr", "fd"]
 FIRST_YEAR, LAST_YEAR = 2015, 2100
+# The models' own past, for a delta base before 2015 (Jasper, 24 Dec 2026: the world's base is 2001-2020): CCKP's
+# historical runs (1950-2014 in one file), of which only 2001-2014 are kept:
+# projections/cckp/<region>/<model>/historical.nc
+HISTORICAL = "historical"
+HIST_FILE = (1950, 2014)  # the years in CCKP's historical files
+HIST_YEARS = (2001, 2014)  # the years kept
 # region -> ((lon0, lat0, lon1, lat1), hemisphere); Europe as in the Europe view, the world's wine belts with a margin
 # (Okanagan 50 N and southern Sweden 58 N in the north; Brazil's São Francisco valley 9 S to Central Otago 45 S)
 REGIONS = {
@@ -73,9 +79,20 @@ BCIS = {"EHI": 10, "HI": 10, "GST": 100, "GSP": 10, "EFD": 100, "EHD": 100, "TN"
 FILL = np.int16(-32768)
 
 
+def file_years(scenario: str) -> tuple[int, int]:
+    """The first and last year in CCKP's file of a scenario."""
+    return HIST_FILE if scenario == HISTORICAL else (FIRST_YEAR, LAST_YEAR)
+
+
+def kept_years(scenario: str) -> tuple[int, int]:
+    """The first and last year stored for a scenario."""
+    return HIST_YEARS if scenario == HISTORICAL else (FIRST_YEAR, LAST_YEAR)
+
+
 def url(var: str, model: str, scenario: str) -> str:
     run = f"{model}-{scenario}"
-    return f"{BASE}/{var}/{run}/timeseries-{var}-monthly-mean_cmip6-x0.25_{run}_timeseries_mean_{FIRST_YEAR}-2100.nc"
+    a, b = file_years(scenario)
+    return f"{BASE}/{var}/{run}/timeseries-{var}-monthly-mean_cmip6-x0.25_{run}_timeseries_mean_{a}-{b}.nc"
 
 
 def key(region: str, model: str, scenario: str) -> str:
@@ -98,22 +115,26 @@ def window(lat: np.ndarray, lon: np.ndarray, box) -> tuple[int, int, np.ndarray,
     return int(rows[0]), int(rows[-1]) + 1, cols, lat[rows], lon180[cols]
 
 
-def season_steps(hemisphere: str = "N") -> list[int]:
-    """The time steps (months since January FIRST_YEAR) of every year's season; -1 where it starts before the data
-    (the Southern Hemisphere's first season, October - December of the year before)."""
+def season_steps(hemisphere: str = "N", scenario: str = SCENARIOS[0]) -> list[int]:
+    """The time steps (months since January of the file's first year) of every kept year's season; -1 where it starts
+    before the data (the Southern Hemisphere's first season of the SSP files, October - December 2014)."""
     months, _ = SEASONS[hemisphere]
+    first_in_file = file_years(scenario)[0]
+    y0, y1 = kept_years(scenario)
     out = []
-    for y in range(FIRST_YEAR, LAST_YEAR + 1):
+    for y in range(y0, y1 + 1):
         for m in months:
             year = y - 1 if hemisphere == "S" and m >= 10 else y  # the vintage: the season ends in its year
-            out.append((year - FIRST_YEAR) * 12 + m - 1 if year >= FIRST_YEAR else -1)
+            out.append((year - first_in_file) * 12 + m - 1 if year >= first_in_file else -1)
     return out
 
 
-def read_var(grid, box, threads: int = 16, hemisphere: str = "N") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(years, months, lat, lon) float32 of one variable: the season months of every year, the box only."""
+def read_var(
+    grid, box, threads: int = 16, hemisphere: str = "N", scenario: str = SCENARIOS[0]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(years, months, lat, lon) float32 of one variable: the season months of every kept year, the box only."""
     r0, r1, cols, lat, lon = window(grid.lat, grid.lon, box)
-    steps = season_steps(hemisphere)
+    steps = season_steps(hemisphere, scenario)
     n_months = len(SEASONS[hemisphere][0])
 
     def slab(t: int) -> np.ndarray:
@@ -154,7 +175,8 @@ def to_nc(
             o.createDimension("year", n_years)
             o.createDimension("lat", len(lat))
             o.createDimension("lon", len(lon))
-            o.createVariable("year", "i2", ("year",))[:] = np.arange(FIRST_YEAR, FIRST_YEAR + n_years)
+            first = kept_years(scenario)[0]
+            o.createVariable("year", "i2", ("year",))[:] = np.arange(first, first + n_years)
             o.createVariable("lat", "f8", ("lat",))[:] = lat
             o.createVariable("lon", "f8", ("lon",))[:] = lon
             for name, scale in BCIS.items():
@@ -193,7 +215,9 @@ def progress(store, region: str, result: str) -> dict:
     }
 
 
-def run(store, models: list[str], region: str = "eu", log=print, open_grid=RemoteGrid) -> int:
+def run(
+    store, models: list[str], region: str = "eu", log=print, open_grid=RemoteGrid, scenarios: list[str] = SCENARIOS
+) -> int:
     """Each missing model run: read the six variables, compute the BCIs, store one file. Returns the runs written."""
     box, hemisphere = REGIONS[region]
     have = set(store.list(f"projections/cckp/{region}/"))
@@ -203,13 +227,14 @@ def run(store, models: list[str], region: str = "eu", log=print, open_grid=Remot
 
     n = 0
     for model in models:
-        for scenario in SCENARIOS:
+        for scenario in scenarios:
             if key(region, model, scenario) in have:
                 continue
             v = {}
             for i, var in enumerate(VARS, 1):
                 status(f"running: {model.split('-r1')[0]} {scenario} {var} ({i}/{len(VARS)})")
-                v[var], lat, lon = read_var(open_grid(url(var, model, scenario)), box, hemisphere=hemisphere)
+                grid = open_grid(url(var, model, scenario))
+                v[var], lat, lon = read_var(grid, box, hemisphere=hemisphere, scenario=scenario)
                 log(f"{model} {scenario} {var}: {v[var].shape}")
             raw = to_nc(bcis(v, lat, hemisphere), lat, lon, model, scenario, hemisphere)
             store.put(key(region, model, scenario), raw, "application/x-netcdf")
@@ -223,10 +248,12 @@ def main() -> None:
     a = argparse.ArgumentParser()
     a.add_argument("--model", help="one model id (default: all 9)")
     a.add_argument("--region", default="eu", choices=sorted(REGIONS))
+    a.add_argument("--historical", action="store_true", help=f"the models' past {HIST_YEARS[0]}-{HIST_YEARS[1]} only")
     args = a.parse_args()
     where = os.environ.get("WX_STORE", "r2")  # a folder for a local try-out
     store = open_store(where) if where != "r2" else R2Store(bucket="winemap-climate", creds="R2_CLIMATE")
-    print(f"{run(store, [args.model] if args.model else MODELS, args.region)} model runs written")
+    scenarios = [HISTORICAL] if args.historical else SCENARIOS
+    print(f"{run(store, [args.model] if args.model else MODELS, args.region, scenarios=scenarios)} model runs written")
 
 
 if __name__ == "__main__":

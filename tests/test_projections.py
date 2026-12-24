@@ -75,6 +75,25 @@ def test_southern_season_is_october_to_april_and_the_year_is_the_vintage():
     assert projections.season_steps("N")[:7] == [3, 4, 5, 6, 7, 8, 9]  # April - October 2015
 
 
+def test_historical_keeps_2001_2014_counted_from_1950():
+    assert projections.url("tasmax", "m1", "historical").endswith("_m1-historical_timeseries_mean_1950-2014.nc")
+    assert projections.url("tasmax", "m1", "ssp245").endswith("_m1-ssp245_timeseries_mean_2015-2100.nc")
+    north = projections.season_steps("N", "historical")
+    assert len(north) == 14 * 7 and north[0] == (2001 - 1950) * 12 + 3  # April 2001
+    south = projections.season_steps("S", "historical")
+    assert south[0] == (2000 - 1950) * 12 + 9 and -1 not in south  # the 2001 vintage starts in October 2000
+
+
+def test_run_historical_writes_its_own_file(tmp_path, monkeypatch):
+    store = LocalStore(tmp_path / "store")
+    monkeypatch.setattr(projections, "report", lambda f, log=print: None)
+    n = projections.run(store, ["m1"], "world_s", log=lambda *_: None, open_grid=FakeGrid, scenarios=["historical"])
+    assert n == 1
+    with netCDF4.Dataset("p.nc", memory=store.get(projections.key("world_s", "m1", "historical"))) as d:
+        assert list(d["year"][:]) == list(range(2001, 2015))
+        assert np.all(np.isfinite(np.ma.filled(d["EHI"][:].astype("f8"), np.nan)))
+
+
 def test_southern_bcis_use_the_southern_months():
     shape = (1, 7, 1, 1)
     v = {k: np.zeros(shape) for k in ("hd35", "tr", "pr")}

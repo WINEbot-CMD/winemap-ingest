@@ -14,6 +14,10 @@ on:
         type: choice
         options: [eu, world_n, world_s]
         default: "eu"
+      historical:
+        description: "the models' past 2001-2014 instead of SSP2-4.5 / SSP5-8.5 (the base for the delta method)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,4 +54,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }} # for monitor/climate.json in winemap-wx (status page)
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           REGION: ${{ inputs.region }} # an input goes in as a variable, never into the script itself
-        run: python -m winemap_ingest.projections --model ${{ matrix.model }} --region "$REGION"
+          HISTORICAL: ${{ inputs.historical }}
+        run: |
+          extra=""; if [ "$HISTORICAL" = "true" ]; then extra="--historical"; fi
+          python -m winemap_ingest.projections --model ${{ matrix.model }} --region "$REGION" $extra
