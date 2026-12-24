@@ -7,6 +7,11 @@ name: Projection maps
 on:
   workflow_dispatch:
     inputs:
+      region:
+        description: "eu (delta + raw, base 2019-2025), or world (delta only, base 2001-2020, the 8-model mean; docs/66)"
+        type: choice
+        options: [eu, world]
+        default: "eu"
       only:
         description: "Optional: one BCI (EHI, HI, GST, GSP, EFD, EHD, TN); default all"
         default: ""
@@ -21,7 +26,7 @@ permissions:
 jobs:
   maps:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300 # the world: ~12 GB to write
     strategy:
       fail-fast: false
       matrix:
@@ -40,4 +45,5 @@ jobs:
           R2_CLIMATE_SECRET_ACCESS_KEY: ${{ secrets.R2_CLIMATE_SECRET_ACCESS_KEY }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python -m winemap_ingest.projection_maps --scenario ${{ matrix.scenario }} ${{ inputs.only && format('--only {0}', inputs.only) || '' }} ${{ inputs.spread_only && '--spread-only' || '' }}
+          REGION: ${{ inputs.region }} # an input goes in as a variable, never into the script itself
+        run: python -m winemap_ingest.projection_maps --region "$REGION" --scenario ${{ matrix.scenario }} ${{ inputs.only && format('--only {0}', inputs.only) || '' }} ${{ inputs.spread_only && '--spread-only' || '' }}

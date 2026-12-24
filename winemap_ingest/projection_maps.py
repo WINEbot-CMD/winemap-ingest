@@ -17,7 +17,11 @@ Two methods, to compare (Jasper: "do both"; docs/38 §8):
     raw    the projections as the models give them (0.25 degrees, drawn as blocks on the 0.1 degree grid).
 Models: "ensemble" = the mean of the 8 within the IPCC likely climate sensitivity; "ec-earth3" on its own.
 
-    python -m winemap_ingest.projection_maps [--scenario ssp245] [--only EHI] [--spread-only]
+World (Jasper, 24 Dec 2026, winemap-nl docs/66): --region world reads the bands world_n and world_s (and their
+historical runs for 2001-2014), the measured bci/era5land/world, and writes bci/cckp/world/: delta only, base 2001-2020,
+the ensemble only.
+
+    python -m winemap_ingest.projection_maps [--region world] [--scenario ssp245] [--only EHI] [--spread-only]
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ from rasterio.shutil import copy as rio_copy
 from rasterio.transform import from_origin
 from rasterio.warp import Resampling, reproject
 
-from .projections import COMPARE, ENSEMBLE, SCENARIOS
+from .projections import COMPARE, ENSEMBLE, HISTORICAL, SCENARIOS
 from .store import R2Store, open_store
 
 BCIS = ["EHI", "HI", "GST", "GSP", "EFD", "EHD", "TN"]
@@ -49,6 +53,18 @@ DECIMALS = {"GST": 2}  # the rest: 1 (as winemap-compute)
 COG = dict(compress="DEFLATE", predictor=3, blocksize=256, overview_resampling="nearest", BIGTIFF="NO")
 METHODS = ["delta", "raw"]
 MODELS = {"ensemble": ENSEMBLE, "ec-earth3": COMPARE}
+# region -> its model bands (projections.py regions), the measured years the delta starts from, methods and models.
+# The world (Jasper, 24 Dec 2026, winemap-nl docs/66): delta only, base 2001-2020 (the models' 2001-2014 from their
+# historical runs), the 8-model mean only (~12 GB). Out: bci/cckp/<region>/... in both cases.
+REGIONS = {
+    "eu": {"bands": ["eu"], "base": BASE, "methods": METHODS, "models": MODELS},
+    "world": {
+        "bands": ["world_n", "world_s"],
+        "base": range(2001, 2021),
+        "methods": ["delta"],
+        "models": {"ensemble": ENSEMBLE},
+    },  # fmt: skip
+}
 TITLES = {
     "EHI": ("Huglin index, extended (Apr–Oct)", "°C·d", "sum"),
     "HI": ("Huglin index, standard (Apr–Sep)", "°C·d", "sum"),
@@ -87,22 +103,44 @@ def read_tif(raw: bytes) -> tuple[np.ndarray, Grid]:
         return r.read(1).astype("f8"), Grid(r.crs.to_string(), r.transform, r.width, r.height)
 
 
-def model_years(store, model: str, scenario: str, bci: str) -> tuple[np.ndarray, list[int], np.ndarray, np.ndarray]:
-    """(years, lat, lon) of one model run, the years, and its axes (lat south to north)."""
-    with netCDF4.Dataset("p.nc", memory=store.get(f"projections/cckp/eu/{model}/{scenario}.nc")) as d:
-        years = [int(y) for y in d["year"][:]]
-        return np.ma.filled(d[bci][:].astype("f8"), np.nan), years, d["lat"][:].astype("f8"), d["lon"][:].astype("f8")
+def model_years(
+    store, model: str, scenario: str, bci: str, band: str = "eu", first: int | None = None
+) -> tuple[np.ndarray, list[int], np.ndarray, np.ndarray]:
+    """(years, lat, lon) of one model run, the years, and its axes (lat south to north). With `first` before the
+    scenario's first year (2015), the model's historical run is put in front (projections.py --historical)."""
+
+    def read(name: str) -> tuple[np.ndarray, list[int], np.ndarray, np.ndarray]:
+        with netCDF4.Dataset("p.nc", memory=store.get(f"projections/cckp/{band}/{model}/{name}.nc")) as d:
+            years = [int(y) for y in d["year"][:]]
+            a = np.ma.filled(d[bci][:].astype("f8"), np.nan)
+            return a, years, d["lat"][:].astype("f8"), d["lon"][:].astype("f8")
+
+    a, years, lat, lon = read(scenario)
+    if first is not None and first < years[0]:
+        h, hy, _, _ = read(HISTORICAL)
+        keep = [i for i, y in enumerate(hy) if first <= y < years[0]]
+        a, years = np.concatenate([h[keep], a]), [hy[i] for i in keep] + years
+    return a, years, lat, lon
+
+
+def to_grid_into(out: np.ndarray, a: np.ndarray, lat: np.ndarray, lon: np.ndarray, grid: Grid, how: Resampling):
+    """A (n, lat, lon) stack at 0.25 degrees onto the 0.1 degree grid of the measured maps, written into `out`
+    (n, height, width) where it has values: several bands (the world's north and south) fill one grid."""
+    res = float(lon[1] - lon[0])
+    src_t = from_origin(lon[0] - res / 2, lat[-1] + res / 2, res, res)  # north-up: flip the rows
+    flat = a.reshape(-1, len(lat), len(lon))[:, ::-1]
+    tmp = np.empty((grid.height, grid.width))
+    for i in range(flat.shape[0]):
+        tmp.fill(np.nan)
+        reproject(flat[i], tmp, src_transform=src_t, src_crs="EPSG:4326", dst_transform=grid.transform,
+                  dst_crs=grid.crs, resampling=how, src_nodata=np.nan, dst_nodata=np.nan)  # fmt: skip
+        np.copyto(out[i], tmp, where=np.isfinite(tmp))
 
 
 def to_grid(a: np.ndarray, lat: np.ndarray, lon: np.ndarray, grid: Grid, how: Resampling) -> np.ndarray:
     """A (…, lat, lon) stack at 0.25 degrees onto the 0.1 degree grid of the measured maps."""
-    res = float(lon[1] - lon[0])
-    src_t = from_origin(lon[0] - res / 2, lat[-1] + res / 2, res, res)  # north-up: flip the rows
-    flat = a.reshape(-1, len(lat), len(lon))[:, ::-1]
-    out = np.full((flat.shape[0], grid.height, grid.width), np.nan)
-    for i in range(flat.shape[0]):
-        reproject(flat[i], out[i], src_transform=src_t, src_crs="EPSG:4326", dst_transform=grid.transform,
-                  dst_crs=grid.crs, resampling=how, src_nodata=np.nan, dst_nodata=np.nan)  # fmt: skip
+    out = np.full((int(np.prod(a.shape[:-2])), grid.height, grid.width), np.nan)
+    to_grid_into(out, a, lat, lon, grid, how)
     return out.reshape(a.shape[:-2] + (grid.height, grid.width))
 
 
@@ -112,57 +150,83 @@ def delta(base_meas: np.ndarray, change: np.ndarray, bci: str) -> np.ndarray:
     return np.maximum(out, 0.0) if bci in COUNTS else out
 
 
-def maps_for(store_clim, store_wx, scenario: str, bci: str, log=print) -> tuple[dict, dict]:
+def measured_mean(store_wx, region: str, bci: str, years) -> tuple[np.ndarray, Grid]:
+    """The mean of the measured seasons (float32), read one year at a time (the world: 4.6 M cells a map)."""
+    total = count = grid = None
+    for y in years:
+        a, grid = read_tif(store_wx.get(f"bci/era5land/{region}/{bci}/{y}.tif"))
+        if total is None:
+            total, count = np.zeros_like(a), np.zeros(a.shape, "i2")
+        ok = np.isfinite(a)
+        total[ok] += a[ok]
+        count += ok
+    return np.where(count > 0, total / np.maximum(count, 1), np.nan).astype("f4"), grid
+
+
+def maps_for(store_clim, store_wx, scenario: str, bci: str, log=print, region: str = "eu") -> tuple[dict, dict]:
     """(method, model) -> (years from 2026, lat, lon) on the measured grid; and per method the ensemble's spread
-    (p10, p90 of the models per year) on the same grid."""
-    meas = [read_tif(store_wx.get(f"bci/era5land/eu/{bci}/{y}.tif")) for y in BASE]
-    grid = meas[0][1]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        base_meas = np.nanmean([m[0] for m in meas], 0)
+    (p10, p90 of the models per year) on the same grid. A region of several bands (the world) fills one grid."""
+    cfg = REGIONS[region]
+    base, methods = cfg["base"], cfg["methods"]
+    base_meas, grid = measured_mean(store_wx, region, bci, base)
     land = np.isfinite(base_meas)
+    dec = DECIMALS.get(bci, 1)
+
+    def finish(v: np.ndarray, as_delta: bool) -> np.ndarray:
+        v = delta(base_meas, v, bci).astype("f4") if as_delta else v
+        v[:, ~land] = np.nan
+        return np.round(v, dec, out=v)
+
     out, spread = {}, {}
-    for name, models in MODELS.items():
-        runs = []
-        for m in models:
-            a, years, lat, lon = model_years(store_clim, m, scenario, bci)
-            runs.append(a)
-        stack = np.stack(runs)  # (models, years, lat, lon)
-        yi = [years.index(y) for y in BASE]
-        keep = [i for i, y in enumerate(years) if y >= FIRST]
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            base_model = np.nanmean(stack[:, yi], 1, keepdims=True)  # each model's own 2019-2025
-            if bci in RATIO:
-                change = np.nanmean(stack[:, keep] / np.where(base_model > 0, base_model, np.nan), 0)
-            else:
-                change = np.nanmean(stack[:, keep] - base_model, 0)
-            raw = np.nanmean(stack[:, keep], 0)
-        d = delta(base_meas, to_grid(change, lat, lon, grid, Resampling.bilinear), bci)
-        r = to_grid(raw, lat, lon, grid, Resampling.nearest)
-        for method, v in (("delta", d), ("raw", r)):
-            v = np.where(land[None], v, np.nan)
-            out[(method, name)] = (np.round(v, DECIMALS.get(bci, 1)), grid)
-        if len(models) > 1:
-            # the band: the 10th and 90th percentile of the models each year (delta: of their change, added to the
-            # measured level as the mean is; raw: of their values)
+    for name, models in cfg["models"].items():
+        grids: dict[str, np.ndarray] = {}  # what -> (years, height, width), filled band by band
+
+        def put(what: str, a: np.ndarray, lat, lon, how: Resampling, grids=grids) -> None:
+            if what not in grids:
+                grids[what] = np.full((a.shape[0], grid.height, grid.width), np.nan, dtype="f4")
+            to_grid_into(grids[what], a, lat, lon, grid, how)
+
+        for band in cfg["bands"]:
+            runs = []
+            for m in models:
+                a, years, lat, lon = model_years(store_clim, m, scenario, bci, band, base[0])
+                runs.append(a)
+            stack = np.stack(runs)  # (models, years, lat, lon)
+            del runs
+            yi = [years.index(y) for y in base]
+            keep = [i for i, y in enumerate(years) if y >= FIRST]
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
+                base_model = np.nanmean(stack[:, yi], 1, keepdims=True)  # each model's own base years
                 fut = stack[:, keep]
                 per = fut / np.where(base_model > 0, base_model, np.nan) if bci in RATIO else fut - base_model
-                for method, src, how in (("delta", per, Resampling.bilinear), ("raw", fut, Resampling.nearest)):
-                    lo, hi = (to_grid(np.nanpercentile(src, q, 0), lat, lon, grid, how) for q in (10, 90))
-                    if method == "delta":
-                        lo, hi = delta(base_meas, lo, bci), delta(base_meas, hi, bci)
-                    dec = DECIMALS.get(bci, 1)
-                    spread[method] = tuple(np.round(np.where(land[None], x, np.nan), dec) for x in (lo, hi))
-        log(f"{scenario} {bci} {name}: {len(keep)} years")
+                put("change", np.nanmean(per, 0), lat, lon, Resampling.bilinear)
+                if "raw" in methods:
+                    put("raw", np.nanmean(fut, 0), lat, lon, Resampling.nearest)
+                if len(models) > 1:
+                    # the band: the 10th and 90th percentile of the models each year (delta: of their change, added
+                    # to the measured level as the mean is; raw: of their values)
+                    for q in (10, 90):
+                        put(f"delta{q}", np.nanpercentile(per, q, 0), lat, lon, Resampling.bilinear)
+                        if "raw" in methods:
+                            put(f"raw{q}", np.nanpercentile(fut, q, 0), lat, lon, Resampling.nearest)
+            del stack, fut, per
+            log(f"{scenario} {bci} {name} {band}: {len(keep)} years")
+        out[("delta", name)] = (finish(grids.pop("change"), True), grid)
+        if "raw" in methods:
+            out[("raw", name)] = (finish(grids.pop("raw"), False), grid)
+        if len(models) > 1:
+            for method in methods:
+                spread[method] = tuple(finish(grids.pop(f"{method}{q}"), method == "delta") for q in (10, 90))
     return out, spread
 
 
-def write(store_wx, scenario: str, method: str, model: str, bci: str, maps: np.ndarray, grid: Grid, years: list[int]):
+def write(
+    store_wx, scenario: str, method: str, model: str, bci: str, maps: np.ndarray, grid: Grid, years: list[int],
+    region: str = "eu",
+):  # fmt: skip
     """Year files, running sums and the series, like winemap-compute's measured layers. Returns the index entry."""
-    base = f"bci/cckp/eu/{scenario}/{method}/{model}/{bci}"
+    base = f"bci/cckp/{region}/{scenario}/{method}/{model}/{bci}"
     cum = np.where(np.isfinite(maps[0]), 0.0, np.nan)
     store_wx.put(f"{base}/cum/{years[0] - 1}.tif", cog_bytes(cum, grid, {"bci": bci}), "image/tiff")
     for i, y in enumerate(years):
@@ -185,29 +249,38 @@ def write(store_wx, scenario: str, method: str, model: str, bci: str, maps: np.n
         }
 
 
-def write_spread(store_wx, scenario: str, method: str, bci: str, lo: np.ndarray, hi: np.ndarray, grid: Grid, years):
+def write_spread(
+    store_wx, scenario: str, method: str, bci: str, lo: np.ndarray, hi: np.ndarray, grid: Grid, years,
+    region: str = "eu",
+):  # fmt: skip
     """The band of the outlook chart: the models' 10th and 90th percentile per year, as series (one band a year)."""
-    base = f"bci/cckp/eu/{scenario}/{method}/ensemble/{bci}"
+    base = f"bci/cckp/{region}/{scenario}/{method}/ensemble/{bci}"
     for name, a in (("series_p10", lo), ("series_p90", hi)):
         raw = cog_bytes(a, grid, {"years": ",".join(map(str, years)), "percentile": name[-3:]}, len(years), series=True)
         store_wx.put(f"{base}/{name}.tif", raw, "image/tiff")
 
 
-def run(store_clim, store_wx, scenarios: list[str], bcis: list[str], log=print, spread_only: bool = False) -> int:
+def run(
+    store_clim, store_wx, scenarios: list[str], bcis: list[str], log=print, spread_only: bool = False,
+    region: str = "eu",
+) -> int:  # fmt: skip
+    cfg = REGIONS[region]
     n = 0
     for scenario in scenarios:
-        index = {(method, model): {} for method in METHODS for model in MODELS}
+        index = {(method, model): {} for method in cfg["methods"] for model in cfg["models"]}
         grid = None
         for bci in bcis:
-            maps, spread = maps_for(store_clim, store_wx, scenario, bci, log)
+            maps, spread = maps_for(store_clim, store_wx, scenario, bci, log, region)
             for method, (lo, hi) in spread.items():
                 years = list(range(FIRST, FIRST + lo.shape[0]))
-                write_spread(store_wx, scenario, method, bci, lo, hi, maps[(method, "ensemble")][1], years)
+                grid_e = maps[(method, "ensemble")][1]
+                write_spread(store_wx, scenario, method, bci, lo, hi, grid_e, years, region)
+            del spread
             if spread_only:
                 continue
             for (method, model), (v, grid) in maps.items():
                 years = list(range(FIRST, FIRST + v.shape[0]))
-                index[(method, model)][bci] = write(store_wx, scenario, method, model, bci, v, grid, years)
+                index[(method, model)][bci] = write(store_wx, scenario, method, model, bci, v, grid, years, region)
                 n += 1
         if spread_only:
             continue
@@ -215,12 +288,12 @@ def run(store_clim, store_wx, scenarios: list[str], bcis: list[str], log=print, 
             doc = {
                 "version": 1,
                 "source": "cckp",
-                "region": "eu",
+                "region": region,
                 "scenario": scenario,
                 "method": method,
                 "model": model,
-                "models": MODELS[model],
-                "base": [BASE[0], BASE[-1]],
+                "models": cfg["models"][model],
+                "base": [cfg["base"][0], cfg["base"][-1]],
                 "formulas": "winemap-nl docs/12_bci_formulas.md, from monthly values (winemap-ingest projections.py)",
                 "period": [2041, 2060],
                 "generated": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -234,7 +307,7 @@ def run(store_clim, store_wx, scenarios: list[str], bcis: list[str], log=print, 
                 },  # fmt: skip
                 "bcis": entries,
             }
-            key = f"bci/cckp/eu/{scenario}/{method}/{model}/index.json"
+            key = f"bci/cckp/{region}/{scenario}/{method}/{model}/index.json"
             old = json.loads(store_wx.get(key) or b"{}") if set(entries) != set(BCIS) else {}
             doc["bcis"] = {**old.get("bcis", {}), **entries}  # --only: keep the other BCIs
             store_wx.put(key, json.dumps(doc, indent=1, ensure_ascii=False).encode(), "application/json")
@@ -246,6 +319,7 @@ def main() -> None:
     a.add_argument("--scenario", choices=SCENARIOS, help="one scenario (default: both)")
     a.add_argument("--only", choices=BCIS, help="one BCI (default: all)")
     a.add_argument("--spread-only", action="store_true", help="only the models' spread (series_p10 / p90)")
+    a.add_argument("--region", default="eu", choices=sorted(REGIONS))
     args = a.parse_args()
     where = os.environ.get("WX_STORE", "r2")  # a folder for a local try-out: both stores in it
     if where != "r2":
@@ -253,7 +327,7 @@ def main() -> None:
     else:
         clim, wx = R2Store(bucket="winemap-climate", creds="R2_CLIMATE"), R2Store(bucket="winemap-wx")
     scenarios = [args.scenario] if args.scenario else SCENARIOS
-    n = run(clim, wx, scenarios, [args.only] if args.only else BCIS, spread_only=args.spread_only)
+    n = run(clim, wx, scenarios, [args.only] if args.only else BCIS, spread_only=args.spread_only, region=args.region)
     print(f"{n} layers written")
 
 
