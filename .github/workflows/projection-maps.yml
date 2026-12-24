@@ -12,6 +12,11 @@ on:
         type: choice
         options: [eu, world]
         default: "eu"
+      scenario:
+        description: "both, or one scenario (a rerun after a time-out)"
+        type: choice
+        options: [both, ssp245, ssp585]
+        default: "both"
       only:
         description: "Optional: one BCI (EHI, HI, GST, GSP, EFD, EHD, TN); default all"
         default: ""
@@ -26,11 +31,11 @@ permissions:
 jobs:
   maps:
     runs-on: ubuntu-latest
-    timeout-minutes: 300 # the world: ~12 GB to write
+    timeout-minutes: 360 # the most GitHub allows; the world took 4 h 40 min for SSP2-4.5 (24 Dec 2026)
     strategy:
       fail-fast: false
       matrix:
-        scenario: [ssp245, ssp585]
+        scenario: ${{ fromJSON(inputs.scenario == 'ssp245' && '["ssp245"]' || inputs.scenario == 'ssp585' && '["ssp585"]' || '["ssp245","ssp585"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
