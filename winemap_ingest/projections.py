@@ -67,6 +67,9 @@ REGIONS = {
     "eu": ((-25.0, 34.0, 45.0, 72.0), "N"),
     "world_n": ((-180.0, 20.0, 180.0, 62.0), "N"),
     "world_s": ((-180.0, -56.0, 180.0, -8.0), "S"),
+    # the whole globe, a test (Jasper, 24 Dec 2026): north of the equator the north's season, south of it the south's
+    "globe_n": ((-180.0, 0.0, 180.0, 72.0), "N"),
+    "globe_s": ((-180.0, -56.0, 180.0, -0.1), "S"),
 }
 # the season per hemisphere: its months in order and their days (February as 28.25)
 SEASONS = {

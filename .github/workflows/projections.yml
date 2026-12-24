@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: "eu, or the world's wine belts: world_n (20-62 N), world_s (8-56 S)"
+        description: "eu, or the world's wine belts: world_n (20-62 N), world_s (8-56 S); globe_n / globe_s: the whole globe (a test)"
         type: choice
-        options: [eu, world_n, world_s]
+        options: [eu, world_n, world_s, globe_n, globe_s]
         default: "eu"
       historical:
         description: "the models' past 2001-2014 instead of SSP2-4.5 / SSP5-8.5 (the base for the delta method)"

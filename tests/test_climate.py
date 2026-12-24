@@ -193,6 +193,20 @@ def test_world_download_a_month_per_request_for_the_box_around_the_missing_areas
     assert store.get(climate.world_key("na", "rr", 2025, 1)) is None
 
 
+def test_world_asks_the_globe_test_first_as_its_own_area(tmp_path, monkeypatch):
+    store = LocalStore(tmp_path)
+    store.put(climate.world_key("globe", "rr", 2020, 10), b"done")
+    monkeypatch.setattr(climate, "era5_cut_areas", lambda var, raw, areas: {r: {(2020, 10): b"packed"} for r in areas})
+    client = FakeClient(plan=("accepted",))
+    kw = dict(queue=5, log=lambda *_: None, client=client, poll=0.01)
+    climate.run_era5_world(store, 0.001, globe=True, **kw)  # no wait for Europe, no wine-belt months
+    first = [(r.request["year"], tuple(r.request["month"]), tuple(r.request["area"])) for r in client.remotes]
+    assert first[0] == ("2020", ("10",), tuple(climate.GLOBE_AREA))  # newest globe month, rr of it was there
+    assert len(first) == 5 and all(a == tuple(climate.GLOBE_AREA) for _, _, a in first)
+    assert len(climate.GLOBE_MONTHS) == 13 and climate.GLOBE_MONTHS[0] == (2019, 10)
+    assert len(json.loads(store.get(climate.GLOBE_PENDING))) == 5 and store.get(climate.WORLD_PENDING) is None
+
+
 def test_world_keeps_its_place_in_the_cds_queue_for_the_next_run(tmp_path, monkeypatch):
     store = LocalStore(tmp_path)
     monkeypatch.setattr(climate, "era5_cut_areas", lambda var, raw, areas: {r: {(2024, 12): b"packed"} for r in areas})

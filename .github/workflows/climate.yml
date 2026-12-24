@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: "knmi, era5, era5-world, era5-hourly or stations"
+        description: "knmi, era5, era5-world, era5-globe (the whole globe's 2020 season, a test), era5-hourly or stations"
         default: "knmi"
       years:
         description: "Optional: newest and oldest year, e.g. '2024 2020'"
@@ -103,6 +103,36 @@ jobs:
         run: |
           if [ -z "$R2_CLIMATE_ACCESS_KEY_ID" ] || [ -z "$CDS_API_KEY" ]; then echo "not set up yet: nothing to do"; exit 0; fi
           python -m winemap_ingest.climate era5-world --minutes 320 --queue 10 ${YEARS:+--years $YEARS}
+
+  era5-globe:
+    # a test of the whole globe (Jasper, 24 Dec 2026): the 2020 season everywhere, 52 month requests, by hand only;
+    # its waiting requests in their own list (state/era5land_globe_pending.json), so a rerun keeps their place
+    if: github.event_name == 'workflow_dispatch' && inputs.source == 'era5-globe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    concurrency:
+      group: climate-era5-globe
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Request missing globe ERA5-Land months
+        env:
+          CDS_API_KEY: ${{ secrets.CDS_API_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_CLIMATE_ACCESS_KEY_ID: ${{ secrets.R2_CLIMATE_ACCESS_KEY_ID }}
+          R2_CLIMATE_SECRET_ACCESS_KEY: ${{ secrets.R2_CLIMATE_SECRET_ACCESS_KEY }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }} # for monitor/climate.json in winemap-wx (status page)
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          YEARS: ${{ inputs.years }} # an input goes in as a variable, never into the script itself
+          PYTHONUNBUFFERED: "1"
+        run: |
+          if [ -z "$R2_CLIMATE_ACCESS_KEY_ID" ] || [ -z "$CDS_API_KEY" ]; then echo "not set up yet: nothing to do"; exit 0; fi
+          python -m winemap_ingest.climate era5-world --globe --minutes 320 --queue 10
 
   era5-hourly:
     # winemap-nl docs/27 step 1: hourly temperature, dewpoint and rain for the disease and frost models

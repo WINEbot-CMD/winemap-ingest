@@ -55,6 +55,12 @@ WORLD_AREAS = {
     "oc": [-8.0, 110.0, -48.0, 180.0],  # Australia and New Zealand
 }
 WORLD_FIRST_YEAR = 1991
+# A test of the whole globe (Jasper, 24 Dec 2026: "try for the world view 2 years, and download the full map"): the 2020
+# season everywhere, tropics included. Its months: the south's 2020 vintage starts in October 2019, the north's season
+# ends in October 2020. Stored as the area "globe"; by hand only (era5-world --globe), with its own list of waiting
+# requests, so the scheduled wine-belt runs never meet a globe request.
+GLOBE_AREA = [72.0, -180.0, -56.0, 180.0]
+GLOBE_MONTHS = [(2019, m) for m in (10, 11, 12)] + [(2020, m) for m in range(1, 11)]
 CDS_URL = "https://cds.climate.copernicus.eu/api"
 
 
@@ -386,11 +392,13 @@ def world_box(areas) -> list[float]:
 
 
 WORLD_PENDING = "state/era5land_world_pending.json"  # the requests still waiting in CDS's queue, for the next run
+GLOBE_PENDING = "state/era5land_globe_pending.json"  # the same for the globe test
 
 
 def run_era5_world(
-    store, minutes: float, years=None, queue: int = 10, log=print, after_europe: bool = True, client=None, poll=30.0
-) -> int:
+    store, minutes: float, years=None, queue: int = 10, log=print, after_europe: bool = True, client=None, poll=30.0,
+    globe: bool = False,
+) -> int:  # fmt: skip
     """The world's wine belts (WORLD_AREAS), newest month first: one request per variable and month for the box
     around every area still missing it, cut into the areas here.
 
@@ -399,9 +407,10 @@ def run_era5_world(
     daily-statistics queue (22 Nov: ~2,250 waiting, 60 running; none of ours started within an hour), the rain runs
     in minutes. So up to `queue` requests wait in CDS's queue at once, and the ones still waiting when a run ends
     are written to WORLD_PENDING and picked up by the next run: their place in the queue is kept, not given up.
-    Stops after 5 failures."""
+    Stops after 5 failures. `globe`: instead, the whole globe's GLOBE_MONTHS (the area "globe", GLOBE_PENDING)."""
     # Jasper, 1 Nov 2026: "Europe first": the world waits until Europe's history is in (one CDS queue for both)
-    if after_europe and not europe_complete(store):
+    pending_key = GLOBE_PENDING if globe else WORLD_PENDING
+    if after_europe and not globe and not europe_complete(store):
         log("Europe's ERA5-Land history is not complete yet: the world waits")
         return 0
     if client is None:
@@ -410,14 +419,19 @@ def run_era5_world(
         client = Client(url=CDS_URL, key=os.environ["CDS_API_KEY"], progress=False, maximum_tries=5)
 
     stop = time.monotonic() + minutes * 60
+    areas = {**WORLD_AREAS, "globe": GLOBE_AREA}
     have = set()
-    for region in WORLD_AREAS:
+    for region in areas:
         have |= set(store.list(f"climate/era5land/{region}/"))
     today = date.today()
     last = date(today.year, today.month, 1) - timedelta(days=1)
     y1, y0 = years if years else (last.year, WORLD_FIRST_YEAR)
     todo = []
-    for year in range(y1, y0 - 1, -1):
+    for year, month in reversed(GLOBE_MONTHS) if globe else []:
+        for var in VARS:
+            if world_key("globe", var, year, month) not in have:
+                todo.append((var, year, month, ["globe"]))
+    for year in range(y1, y0 - 1, -1) if not globe else []:
         for month in range(12, 0, -1):
             if date(year, month, 1) > last:
                 continue
@@ -427,7 +441,7 @@ def run_era5_world(
                     todo.append((var, year, month, missing))
 
     waiting: list = []  # [remote, job]; a Remote cannot be a dict key (not hashable)
-    raw = store.get(WORLD_PENDING)
+    raw = store.get(pending_key)
     for item in json.loads(raw) if raw else []:
         job = (item["var"], item["year"], item["month"], item["regions"])
         try:
@@ -440,15 +454,15 @@ def run_era5_world(
 
     def remember() -> None:  # after every change, so a run cut off by the job's time limit loses nothing
         items = [{"id": r.request_id, "var": v, "year": y, "month": m, "regions": g} for r, (v, y, m, g) in waiting]
-        store.put(WORLD_PENDING, json.dumps(items).encode(), "application/json")
+        store.put(pending_key, json.dumps(items).encode(), "application/json")
 
     def save(remote, job) -> str:
         var, year, month, regions = job
         with tempfile.TemporaryDirectory() as tmp:
             part = Path(tmp) / "cds.nc"
             remote.download(str(part))
-            areas = {r: WORLD_AREAS[r] for r in regions}
-            for region, months in era5_cut_areas(var, part.read_bytes(), areas).items():
+            cut = {r: areas[r] for r in regions}
+            for region, months in era5_cut_areas(var, part.read_bytes(), cut).items():
                 if (year, month) in months:
                     store.put(world_key(region, var, year, month), months[(year, month)], "application/x-netcdf")
         return f"{var} {year}-{month:02d} ({len(regions)} areas)"
@@ -462,7 +476,7 @@ def run_era5_world(
             if job is None:
                 break
             var, year, month, regions = job
-            box = world_box(WORLD_AREAS[r] for r in regions)
+            box = world_box(areas[r] for r in regions)
             _, dataset, request = next(r for r in era5_requests(year, month, box) if r[0] == var)
             try:
                 waiting.append((client.submit(dataset, request), job))
@@ -620,6 +634,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--years", type=int, nargs=2, metavar=("NEWEST", "OLDEST"))
     p.add_argument("--minutes", type=float, default=320)
     p.add_argument("--queue", type=int, default=10)
+    p.add_argument("--globe", action="store_true", help="the whole globe's 2020 season (a test), not the wine belts")
     for name in ("pack-knmi", "pack-era5"):
         p = sub.add_parser(name)
         p.add_argument("raw", type=Path)
@@ -634,7 +649,10 @@ def main(argv: list[str] | None = None) -> None:
         n = run_era5(store, a.minutes, a.years)
         report("era5land", store, f"{n} months written")
     elif a.cmd == "era5-world":
-        n = run_era5_world(store, a.minutes, a.years, a.queue)
+        n = run_era5_world(store, a.minutes, a.years, a.queue, globe=a.globe)
+        if a.globe:
+            print(f"{n} globe months written")
+            return
         waiting = not europe_complete(store)  # the status page says why nothing came (Jasper: "Europe first")
         report("era5land-world", store, "waiting: Europe first" if waiting else f"{n} years written")
     elif a.cmd == "pack-knmi":
